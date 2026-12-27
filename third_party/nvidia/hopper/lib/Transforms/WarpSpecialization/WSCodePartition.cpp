@@ -2463,6 +2463,106 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
   }
 }
 
+// Resolve the planner `buffer.id` carried by a channel buffer value. The id is
+// stamped on the allocating op (local_alloc / tmem_alloc); look through
+// effect-free single-operand view ops (subslice/subview/reinterpret) to reach
+// it. Returns nullopt when the id cannot be resolved (e.g. block arguments or
+// ops without the stamp); callers treat that as unknown.
+static std::optional<int> getGuardedBufferId(Value buffer) {
+  Operation *op = buffer.getDefiningOp();
+  // Stop at anything with memory effects: a copy materializes a different
+  // buffer, so its source's id must not be attributed to it.
+  while (op && !op->getAttrOfType<IntegerAttr>("buffer.id")) {
+    if (!mlir::isMemoryEffectFree(op) || op->getNumOperands() != 1 ||
+        op->getNumResults() != 1)
+      return std::nullopt;
+    Value src = op->getOperand(0);
+    if (!isa<ttg::MemDescType>(src.getType()) ||
+        !isa<ttg::MemDescType>(op->getResult(0).getType()))
+      return std::nullopt;
+    op = src.getDefiningOp();
+  }
+  if (!op)
+    return std::nullopt;
+  return (int)op->getAttrOfType<IntegerAttr>("buffer.id").getInt();
+}
+
+static void collectChannelSyncValues(const CommChannel &comm,
+                                     DenseSet<Value> &syncValues) {
+  for (auto &kv : comm.tokens)
+    syncValues.insert(kv.second);
+  if (comm.producerBarrier)
+    syncValues.insert(*comm.producerBarrier);
+  for (auto &kv : comm.consumerBarriers)
+    syncValues.insert(kv.second);
+}
+
+static bool channelSharesSync(const CommChannel &comm,
+                              const DenseSet<Value> &syncValues) {
+  for (auto &kv : comm.tokens)
+    if (syncValues.contains(kv.second))
+      return true;
+  if (comm.producerBarrier && syncValues.contains(*comm.producerBarrier))
+    return true;
+  for (auto &kv : comm.consumerBarriers)
+    if (syncValues.contains(kv.second))
+      return true;
+  return false;
+}
+
+// Guarded buffer ids for endpoints created for `channels`: each channel's own
+// buffer id, plus the ids of any channels sharing a token or barrier alloc
+// with them. Channels sharing a barrier interact through its phase protocol,
+// so an endpoint on the shared barrier guards all of them. Channels whose id
+// cannot be resolved are skipped (unknown); the stamped set stays sound.
+static SmallVector<int>
+getGuardedBufferIds(ArrayRef<Channel *> channels,
+                    const DenseMap<Channel *, CommChannel> &tokenMap,
+                    const DenseMap<Channel *, Value> &bufferMap) {
+  DenseSet<Value> syncValues;
+  for (Channel *ch : channels) {
+    auto it = tokenMap.find(ch);
+    if (it != tokenMap.end())
+      collectChannelSyncValues(it->second, syncValues);
+  }
+  SmallVector<int> ids;
+  DenseSet<int> seen;
+  auto addChannel = [&](Channel *ch) {
+    auto it = bufferMap.find(ch);
+    if (it == bufferMap.end())
+      return;
+    if (auto id = getGuardedBufferId(it->second))
+      if (seen.insert(*id).second)
+        ids.push_back(*id);
+  };
+  for (Channel *ch : channels)
+    addChannel(ch);
+  if (!syncValues.empty()) {
+    for (auto &kv : tokenMap) {
+      if (channelSharesSync(kv.second, syncValues))
+        addChannel(kv.first);
+    }
+  }
+  return ids;
+}
+
+static SmallVector<int>
+getGuardedBufferIds(Channel *channel,
+                    const DenseMap<Channel *, CommChannel> &tokenMap,
+                    const DenseMap<Channel *, Value> &bufferMap) {
+  return getGuardedBufferIds(ArrayRef<Channel *>(&channel, 1), tokenMap,
+                             bufferMap);
+}
+
+static SmallVector<int>
+getGuardedBufferIds(Channel *first, Channel *second,
+                    const DenseMap<Channel *, CommChannel> &tokenMap,
+                    const DenseMap<Channel *, Value> &bufferMap) {
+  Channel *channels[2] = {first, second};
+  return getGuardedBufferIds(ArrayRef<Channel *>(channels, 2), tokenMap,
+                             bufferMap);
+}
+
 // Lower producers for channels. Here channels are grouped in
 // "channelsGroupedByConsumers". tokenMap tracks the set of tokens for each
 // channel.
@@ -3782,6 +3882,9 @@ void insertAsyncComm(
             WSBarrierAttr::forDstTaskAndDirection(
                 funcOp.getContext(), masterChannel->relation.first,
                 WSBarrierAttr::kDirectionForward)
+                .withGuardedBufferIds(
+                    funcOp.getContext(),
+                    getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                 .build(funcOp.getContext());
         // Move the completion barrier to the last MMA of a fused producer
         // range. Only the fused-MMA shape this was designed for qualifies:
@@ -4110,6 +4213,10 @@ void insertAsyncComm(
               headProducer->getLoc(), guardToken, bufferIdx, phase,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         foundGuardCh->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, foundGuardCh, tokenMap,
+                                          bufferMap))
                   .build(funcOp.getContext()));
 
           // Insert ConsumerReleaseOp after the guard channel's
@@ -4134,6 +4241,10 @@ void insertAsyncComm(
               guardConsumerReleasePoint->getLoc(), guardToken, guardBufIdx,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         masterChannel->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, foundGuardCh, tokenMap,
+                                          bufferMap))
                   .build(funcOp.getContext()));
 
           LLVM_DEBUG({
@@ -4156,10 +4267,14 @@ void insertAsyncComm(
           }
           mmaOp.setIsAsync(true);
         } else {
-          auto waitConstraints = WSBarrierAttr::forDstTaskAndDirection(
-                                     funcOp.getContext(), consumerTaskId,
-                                     WSBarrierAttr::kDirectionBackward)
-                                     .build(funcOp.getContext());
+          auto waitConstraints =
+              WSBarrierAttr::forDstTaskAndDirection(
+                  funcOp.getContext(), consumerTaskId,
+                  WSBarrierAttr::kDirectionBackward)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
+                  .build(funcOp.getContext());
           // If the channel's producer lives in a loop that strictly encloses
           // the consumer MMA's loop, the buffer is loop-invariant across the
           // inner loop (e.g. HSTU reduce_dq: k/v are TMA-loaded per KV block in
@@ -4261,6 +4376,10 @@ void insertAsyncComm(
               tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
                   annotTarget->getLoc(), perTileTok, tileBufIdx, tilePhase,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
               LDBG("create inline per-tile ProducerAcquire in SubtiledRegionOp "
                    << masterChannel->uniqID << " ");
@@ -4280,6 +4399,9 @@ void insertAsyncComm(
             tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
                 annotTarget->getLoc(), tileToken, tileBufIdx, tilePhase,
                 WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                    .withGuardedBufferIds(
+                        funcOp.getContext(),
+                        getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                     .build(funcOp.getContext()));
             LDBG("create inline ProducerAcquire in SubtiledRegionOp "
                  << masterChannel->uniqID << " ");
@@ -4297,6 +4419,10 @@ void insertAsyncComm(
               builder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
                   headProducer->getLoc(), token.second, bufferIdx, phase,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
           LLVM_DEBUG({
             LDBG("Insert ProducerAcquireOp " << masterChannel->uniqID << " ");
@@ -4365,6 +4491,11 @@ void insertAsyncComm(
                     phaseFlipped,
                     WSBarrierAttr::forDstTask(funcOp.getContext(),
                                               earlyToken.first)
+                        .withGuardedBufferIds(
+                            funcOp.getContext(),
+                            getGuardedBufferIds(masterChannel,
+                                                earlyChannelForReuseSync,
+                                                tokenMap, bufferMap))
                         .build(funcOp.getContext()));
             acquireOp->emitRemark()
                 << "reuse barrier: channel " << masterChannel->uniqID
@@ -4428,6 +4559,10 @@ void insertAsyncComm(
                     headProducer->getLoc(), wrapToken.second, bufferIdx, phase,
                     WSBarrierAttr::forDstTask(funcOp.getContext(),
                                               wrapToken.first)
+                        .withGuardedBufferIds(
+                            funcOp.getContext(),
+                            getGuardedBufferIds(masterChannel, wrapCh, tokenMap,
+                                                bufferMap))
                         .build(funcOp.getContext()));
           }
         }
@@ -4467,6 +4602,10 @@ void insertAsyncComm(
               tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerCommitOp>(
                   annotTarget->getLoc(), perTileTok, tileBufIdx,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
               emittedSubtiledPerTileProducer.insert(
                   commitSubtiled.getOperation());
@@ -4487,6 +4626,9 @@ void insertAsyncComm(
             tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerCommitOp>(
                 annotTarget->getLoc(), tileToken, tileBufIdx,
                 WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                    .withGuardedBufferIds(
+                        funcOp.getContext(),
+                        getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                     .build(funcOp.getContext()));
             LDBG("create inline ProducerCommit in SubtiledRegionOp "
                  << masterChannel->uniqID << " ");
@@ -4505,6 +4647,10 @@ void insertAsyncComm(
               builder.createWithAsyncTaskIds<ttnvws::ProducerCommitOp>(
                   tailProducer->getLoc(), token.second, bufferIdx,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
         }
       }
@@ -4622,6 +4768,9 @@ void insertAsyncComm(
           builder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
               sibProducer->getLoc(), token, sibBufferIdx, ownerPhase,
               WSBarrierAttr::forDstTask(funcOp.getContext(), consumerTask)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(sib, tokenMap, bufferMap))
                   .build(funcOp.getContext()));
         }
       }
@@ -4670,6 +4819,9 @@ void insertAsyncComm(
                 ownerOverwriteLoop.getLoc(), sibTok.second, sibBufferIdx,
                 sibPhase,
                 WSBarrierAttr::forDstTask(funcOp.getContext(), sibTok.first)
+                    .withGuardedBufferIds(
+                        funcOp.getContext(),
+                        getGuardedBufferIds(sib, tokenMap, bufferMap))
                     .build(funcOp.getContext()));
           }
         }
@@ -4737,6 +4889,9 @@ void insertAsyncComm(
               insertTarget->getLoc(), tileToken, tileBufIdx, tilePhase,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         masterChannel->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                   .build(funcOp.getContext()));
           LDBG("create inline ConsumerWait in SubtiledRegionOp "
                << masterChannel->uniqID << " ");
@@ -4752,6 +4907,9 @@ void insertAsyncComm(
               tokenHeadConsumer->getLoc(), token.second, bufferIdx, phase,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         masterChannel->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                   .build(funcOp.getContext()));
           // Propagate the actual consumer's loop schedule to the
           // phase/bufferIdx value ops. These were computed earlier (by
@@ -4889,6 +5047,10 @@ void insertAsyncComm(
                     consumerReleasePoint->getLoc(), token.second, bufferIdx,
                     WSBarrierAttr::forDstTask(funcOp.getContext(),
                                               masterChannel->relation.first)
+                        .withGuardedBufferIds(funcOp.getContext(),
+                                              getGuardedBufferIds(masterChannel,
+                                                                  tokenMap,
+                                                                  bufferMap))
                         .build(funcOp.getContext()));
             if (readsGenerically)
               releaseOp->setAttr(ttng::kFenceGenericReadsAttrName,
@@ -4958,6 +5120,9 @@ void insertAsyncComm(
           WSBarrierAttr::forDstTaskAndDirection(
               funcOp.getContext(), masterChannel->relation.first,
               WSBarrierAttr::kDirectionForward)
+              .withGuardedBufferIds(
+                  funcOp.getContext(),
+                  getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
               .build(funcOp.getContext());
       optimizeTMALoads(builder, tmaLoads, *commChannel.producerBarrier,
                        bufferIdx, bufferIdx, phase, tmaHeadProducer,
@@ -6036,6 +6201,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // rewrites the alloc ops (which would lose the local_store users).
   struct StagingReuseInfo {
     unsigned targetBufferId;
+    unsigned stagingBufferId;
     AsyncTaskId drainedStoreTask;
     Operation *firstStore;
   };
@@ -6070,8 +6236,9 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
            << " but does not have one local_store/drained-store task");
       return;
     }
-    stagingReuseInfos.push_back(
-        {(unsigned)reuseAttr.getInt(), drainedStoreTasks.front(), firstStore});
+    stagingReuseInfos.push_back({(unsigned)reuseAttr.getInt(),
+                                 (unsigned)bufferIdAttr.getInt(),
+                                 drainedStoreTasks.front(), firstStore});
     LDBG("Step 4.5: collected staging reuse: target buffer.id="
          << reuseAttr.getInt() << " firstStore found");
   });
@@ -6160,6 +6327,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     AsyncTaskId loadTask = -1;
     unsigned matched = 0;
     bool consistent = true;
+    SmallVector<int> guardedStagingIds;
     for (auto &info : stagingReuseInfos) {
       auto it = bufferIdToChannel.find(info.targetBufferId);
       if (it == bufferIdToChannel.end() || !it->second->getSrcOp())
@@ -6172,7 +6340,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
         continue;
       AsyncTaskId storeTask = info.drainedStoreTask;
       AsyncTaskId lTask = lTaskIds.front();
-      if (matched++ == 0) {
+      if (matched == 0) {
         outerLoop = loop;
         drainedStoreTask = storeTask;
         loadTask = lTask;
@@ -6180,6 +6348,12 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
                  lTask != loadTask) {
         consistent = false;
       }
+      // The single cross-tile token guards every matched pair: both the
+      // target operand buffer the next tile's loads overwrite and the staging
+      // allocation the drained store reads.
+      guardedStagingIds.push_back((int)info.targetBufferId);
+      guardedStagingIds.push_back((int)info.stagingBufferId);
+      ++matched;
     }
 
     if (matched && !consistent) {
@@ -6257,7 +6431,9 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
             getBufferIdxAndPhase(acqBuilder, acqLoc, ivExt, /*numBuffers=*/1);
         acqBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
             acqLoc, reuseToken, idxPhase.first, idxPhase.second,
-            WSBarrierAttr::forDstTask(ctx, drainedStoreTask).build(ctx));
+            WSBarrierAttr::forDstTask(ctx, drainedStoreTask)
+                .withGuardedBufferIds(ctx, guardedStagingIds)
+                .build(ctx));
 
         // consumer_release at the bottom of the drained-store task, after its
         // TMA store waits have completed.
@@ -6269,7 +6445,9 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
             term->getLoc(), 0, 32);
         relBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
             term->getLoc(), reuseToken, bufIdx,
-            WSBarrierAttr::forDstTask(ctx, loadTask).build(ctx));
+            WSBarrierAttr::forDstTask(ctx, loadTask)
+                .withGuardedBufferIds(ctx, guardedStagingIds)
+                .build(ctx));
         LDBG("Step 7.5: inserted cross-tile staging-reuse WAR barrier (load "
              << loadTask << " -> drained store " << drainedStoreTask << ")");
       }
